@@ -6,16 +6,35 @@ import { esc, api, toast, fmtSize, fmtDate, fmtDuration, guard, copyText } from 
 const recorderType = () => ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm'].find((t) => window.MediaRecorder?.isTypeSupported?.(t));
 
 /** Voiceover card in the story editor. `story.voiceovers` from GET /stories/:id. */
+/** Why this browser can't record, in words a reporter can act on; null when it can. */
+function recordBlocker() {
+  if (!window.isSecureContext) {
+    return 'Recording only works on the secure link that starts with https:// (the one the admin shared), not the Wi-Fi address with numbers. '
+      + 'Open the https link, or record in your voice recorder app and tap Upload audio.';
+  }
+  if (/FBAN|FBAV|Instagram|WhatsApp|Line\//i.test(navigator.userAgent) || !navigator.mediaDevices?.getUserMedia) {
+    return 'This browser can\'t use the microphone. If you opened the link from WhatsApp, tap ⋯ and choose "Open in Safari" (iPhone) or "Open in Chrome" (Android), then try again.';
+  }
+  if (!window.MediaRecorder) return 'This phone\'s browser is too old to record. Update the phone, or record in your voice recorder app and tap Upload audio.';
+  return null;
+}
+
+// Phones save voice recordings in many formats; list them so pickers don't grey any out.
+const AUDIO_ACCEPT = 'audio/*,.m4a,.mp3,.aac,.wav,.ogg,.opus,.amr,.3gp,.caf,.webm,.flac';
+
 export function renderVoiceover(el, story, locked, onChange) {
-  const canRecord = Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder && window.isSecureContext);
+  const iphone = /iPhone|iPad/.test(navigator.userAgent);
   el.innerHTML = `
     <div class="panel-head" style="margin:0"><h2 style="margin:0">🎙️ Voiceover <span class="hint" style="font-weight:400">for Instagram &amp; YouTube</span></h2></div>
-    <p class="hint" style="margin:0">Read the script aloud in a quiet place, holding the phone about a hand's length away.
-      ${!locked && !canRecord ? 'Recording here needs a secure (https) connection. Record with your phone\'s voice recorder app, then tap <strong>Upload audio</strong>.' : ''}</p>
+    <p class="hint" style="margin:0">Read the script aloud in a quiet place, holding the phone about a hand's length away.</p>
     ${locked ? '' : `<div class="row">
-      ${canRecord ? '<button class="primary" data-rec>● Record</button>' : ''}
-      <label class="btn" style="margin:0">⬆ Upload audio<input type="file" accept="audio/*" hidden data-file></label>
-      <span class="rec-state hint" data-state></span></div>`}
+      <button class="primary" data-rec>● Record</button>
+      <label class="btn" style="margin:0">⬆ Upload audio<input type="file" accept="${AUDIO_ACCEPT}" hidden data-file></label>
+      <span class="rec-state hint" data-state></span></div>
+      <details class="hint"><summary>Recorded in another app?</summary>
+        ${iphone ? 'iPhone Voice Memos: open the recording, tap ⋯ → <strong>Save to Files</strong>. Then tap <strong>Upload audio</strong> → <strong>Browse</strong> and pick it.'
+          : 'Tap <strong>Upload audio</strong> and pick the recording (look in <strong>Recordings</strong>, <strong>Music/Audio</strong> or <strong>WhatsApp Audio</strong>).'}
+        WhatsApp voice notes, MP3, M4A, WAV and AMR all work.</details>`}
     <div class="stack" data-list>${story.voiceovers.length ? story.voiceovers.map((m, i) => `
       <div class="voice-item" data-id="${m.id}">
         <strong>Take ${i + 1}</strong>
@@ -29,11 +48,16 @@ export function renderVoiceover(el, story, locked, onChange) {
     const form = new FormData();
     form.append('file', blob, name);
     state.textContent = 'Saving voiceover…';
-    const res = await fetch(`/api/stories/${story.id}/voiceover`, { method: 'POST', body: form });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) { state.textContent = ''; return toast(data.error || 'Could not save the voiceover', true); }
-    toast('Voiceover saved');
-    onChange();
+    try {
+      const res = await fetch(`/api/stories/${story.id}/voiceover`, { method: 'POST', body: form });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Could not save the voiceover (${res.status})`);
+      toast('Voiceover saved');
+      onChange();
+    } catch (err) {
+      state.textContent = '';
+      toast(/fetch|network/i.test(err.message) ? 'Upload failed — check the internet connection and try again.' : err.message, true);
+    }
   };
 
   el.querySelector('[data-file]')?.addEventListener('change', (e) => {
@@ -45,6 +69,8 @@ export function renderVoiceover(el, story, locked, onChange) {
   el.querySelector('[data-rec]')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget;
     if (rec) { rec.stop(); return; }
+    const blocked = recordBlocker();
+    if (blocked) { alert(blocked); return; }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
       const type = recorderType();
@@ -66,7 +92,13 @@ export function renderVoiceover(el, story, locked, onChange) {
       btn.classList.add('recording');
       timer = setInterval(() => { state.textContent = `Recording ${fmtDuration((Date.now() - started) / 1000)}`; }, 250);
     } catch (err) {
-      toast(err.name === 'NotAllowedError' ? 'Please allow the microphone for this site.' : 'Microphone not available: ' + err.message, true);
+      if (err.name === 'NotAllowedError') {
+        alert(/iPhone|iPad/.test(navigator.userAgent)
+          ? 'The microphone is blocked for this site. In Safari, tap "aA" in the address bar → Website Settings → Microphone → Allow, then tap Record again.'
+          : 'The microphone is blocked for this site. Tap the icon left of the address → Permissions (or Site settings) → Microphone → Allow, then tap Record again.');
+      } else {
+        toast('Microphone not available: ' + err.message, true);
+      }
     }
   });
 

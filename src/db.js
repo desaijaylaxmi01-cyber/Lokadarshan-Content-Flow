@@ -154,6 +154,15 @@ addColumn('stories', 'yt_title', "TEXT NOT NULL DEFAULT ''");
 addColumn('stories', 'yt_description', "TEXT NOT NULL DEFAULT ''");
 // '' = file for the website, 'voiceover' = reporter's narration, 'final_instagram' / 'final_youtube' = edited videos.
 addColumn('media', 'purpose', "TEXT NOT NULL DEFAULT ''");
+addColumn('assets', 'folder', "TEXT NOT NULL DEFAULT ''");
+// Uploads arrive as numbered chunks, several at a time; each received chunk is recorded here.
+addColumn('uploads', 'chunk_size', 'INTEGER NOT NULL DEFAULT 8388608');
+db.exec(`CREATE TABLE IF NOT EXISTS upload_chunks (
+  upload_id TEXT NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
+  idx INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  PRIMARY KEY (upload_id, idx)
+)`);
 addColumn('stories', 'featured_asset_id', 'INTEGER REFERENCES assets(id) ON DELETE SET NULL');
 if (addColumn('sites', 'default_media', "TEXT NOT NULL DEFAULT 'all'")) {
   db.prepare("UPDATE sites SET default_media = 'photo' WHERE key = 'belagavi-insider'").run();

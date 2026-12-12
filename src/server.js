@@ -11,7 +11,7 @@ import { db, UPLOAD_DIR, ASSET_DIR, PARTIAL_DIR, getSetting, setSetting } from '
 import {
   COOKIE, createSession, hashPassword, verifyPassword, sessionMiddleware, requireUser, requireRole,
 } from './auth.js';
-import { translateStory, translationAvailable, LANGUAGES } from './translate.js';
+import { translateStory, translationAvailable, translationKeySource, describeApiError, LANGUAGES } from './translate.js';
 import { publishTo, testConnection } from './publishers.js';
 import { enqueue, grabFrame, assetPath, startMediaWorker, diskUsage, ffmpegAvailable, convertToM4a } from './media.js';
 
@@ -219,12 +219,22 @@ app.post('/api/stories/:id/reject', requireRole('editor', 'admin'), h(async (req
   res.json({ ok: true });
 }));
 
+async function translate(input) {
+  try {
+    return await translateStory(input);
+  } catch (e) {
+    const message = describeApiError(e);
+    if (message) throw new HttpError(502, message);
+    throw e;
+  }
+}
+
 app.post('/api/stories/:id/translate', requireWriter, h(async (req, res) => {
   const story = loadStory(req);
   assertEditable(req.user, story);
-  if (!translationAvailable()) throw new HttpError(503, 'Translation is not configured. Ask the admin to set ANTHROPIC_API_KEY on the server.');
+  if (!translationAvailable()) throw new HttpError(503, 'Translation is not set up yet. An admin can add the API key in Admin → English translation.');
   if (!story.title.trim() && !story.body.trim()) throw new HttpError(400, 'Write the headline and script before translating.');
-  const result = await translateStory({ title: story.title, summary: story.summary, body: story.body, sourceLang: story.source_lang });
+  const result = await translate({ title: story.title, summary: story.summary, body: story.body, sourceLang: story.source_lang });
   db.prepare(`UPDATE stories SET en_title = ?, en_summary = ?, en_body = ?, translated_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`)
     .run(result.title, result.summary, result.body, story.id);
   res.json(result);
@@ -288,6 +298,20 @@ app.delete('/api/media/:mediaId', requireWriter, h(async (req, res) => {
 // ---------- Media library (cameraman uploads) ----------
 
 const LIBRARY_TYPES = /^(image|video)\//;
+const CHUNK_SIZE = 8 * 1024 * 1024;
+// Camcorder and older formats that phones/PCs often send without a proper type.
+const VIDEO_EXTS = ['mp4', 'mov', 'm4v', 'mts', 'm2ts', 'ts', 'avi', 'mkv', 'wmv', 'flv', 'mpg', 'mpeg', '3gp', 'webm', 'mxf'];
+const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'heic', 'heif', 'webp', 'gif'];
+const extOf = (name) => path.extname(String(name)).slice(1).toLowerCase();
+
+function libraryType(name, mime) {
+  if (LIBRARY_TYPES.test(mime)) return mime;
+  if (VIDEO_EXTS.includes(extOf(name))) return 'video/' + extOf(name);
+  if (IMAGE_EXTS.includes(extOf(name))) return 'image/' + extOf(name);
+  return null;
+}
+
+const cleanFolder = (f) => String(f || '').replace(/[\\/]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
 
 function withFrames(asset) {
   asset.frames = db.prepare('SELECT id, t, custom FROM frames WHERE asset_id = ? ORDER BY t').all(asset.id);
@@ -306,47 +330,58 @@ function loadUpload(req) {
   return u;
 }
 
-// Resumable upload, step 1: announce the file.
+const chunkCount = (u) => Math.ceil(u.size / u.chunk_size);
+const uploadStatus = (u) => {
+  const chunks = db.prepare('SELECT idx, size FROM upload_chunks WHERE upload_id = ? ORDER BY idx').all(u.id);
+  return { id: u.id, size: u.size, chunkSize: u.chunk_size, chunks: chunks.map((c) => c.idx), received: chunks.reduce((n, c) => n + c.size, 0) };
+};
+
+// Resumable upload, step 1: announce the file. The file is then sent as numbered chunks, several at once.
 app.post('/api/uploads', requireUser, h(async (req, res) => {
-  const { name = '', size = 0, mime = '' } = req.body;
-  if (!LIBRARY_TYPES.test(mime)) throw new HttpError(400, `Only videos and photos can go to the media library (${name}).`);
+  const { name = '', size = 0 } = req.body;
+  const mime = libraryType(name, String(req.body.mime || ''));
+  if (!mime) throw new HttpError(400, `Only videos and photos can go to the media library (${name}).`);
   if (!(size > 0) || size > MAX_UPLOAD_MB * 1024 * 1024) throw new HttpError(400, `File must be smaller than ${MAX_UPLOAD_MB} MB.`);
   const id = crypto.randomUUID();
-  db.prepare('INSERT INTO uploads (id, user_id, name, mime, size) VALUES (?,?,?,?,?)').run(id, req.user.id, String(name).slice(0, 200), mime, size);
-  fs.writeFileSync(path.join(PARTIAL_DIR, id), '');
-  res.json({ id, received: 0 });
+  db.prepare('INSERT INTO uploads (id, user_id, name, mime, size, chunk_size) VALUES (?,?,?,?,?,?)')
+    .run(id, req.user.id, String(name).slice(0, 200), mime, size, CHUNK_SIZE);
+  const fd = fs.openSync(path.join(PARTIAL_DIR, id), 'w');
+  fs.ftruncateSync(fd, size);
+  fs.closeSync(fd);
+  res.json(uploadStatus(loadUpload({ ...req, params: { id } })));
 }));
 
-// Step 1b: after a network drop, ask how much arrived.
+// Step 1b: after a network drop or reopening the page, ask which chunks arrived.
 app.get('/api/uploads/:id', requireUser, h(async (req, res) => {
-  const u = loadUpload(req);
-  res.json({ id: u.id, received: u.received, size: u.size });
+  res.json(uploadStatus(loadUpload(req)));
 }));
 
-// Step 2: send the next chunk. Upload-Offset must equal the bytes already received.
+// Step 2: send chunk number ?chunk=N (any order; resending one is harmless).
 app.put('/api/uploads/:id', requireUser, express.raw({ type: () => true, limit: '20mb' }), h(async (req, res) => {
   const u = loadUpload(req);
-  const offset = Number(req.get('Upload-Offset'));
-  if (offset !== u.received) return res.status(409).json({ error: 'Offset mismatch', received: u.received });
+  const idx = Number(req.query.chunk);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= chunkCount(u)) throw new HttpError(400, 'Invalid chunk number.');
+  const expected = Math.min(u.chunk_size, u.size - idx * u.chunk_size);
   const chunk = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-  if (u.received + chunk.length > u.size) throw new HttpError(400, 'More data than the announced file size.');
-  await fs.promises.appendFile(path.join(PARTIAL_DIR, u.id), chunk);
-  const received = u.received + chunk.length;
-  db.prepare('UPDATE uploads SET received = ? WHERE id = ?').run(received, u.id);
-  res.json({ received });
+  if (chunk.length !== expected) throw new HttpError(400, `Chunk ${idx} should be ${expected} bytes, got ${chunk.length}.`);
+  const fh = await fs.promises.open(path.join(PARTIAL_DIR, u.id), 'r+');
+  try { await fh.write(chunk, 0, chunk.length, idx * u.chunk_size); } finally { await fh.close(); }
+  db.prepare('INSERT OR REPLACE INTO upload_chunks (upload_id, idx, size) VALUES (?, ?, ?)').run(u.id, idx, chunk.length);
+  res.json({ received: uploadStatus(u).received });
 }));
 
-// Step 3: all bytes arrived; add to the library and start processing.
+// Step 3: all chunks arrived; add to the library and start processing.
 app.post('/api/uploads/:id/complete', requireUser, h(async (req, res) => {
   const u = loadUpload(req);
-  if (u.received !== u.size) throw new HttpError(400, `Upload incomplete (${u.received} of ${u.size} bytes).`);
+  const status = uploadStatus(u);
+  if (status.chunks.length !== chunkCount(u)) throw new HttpError(400, `Upload incomplete (${status.received} of ${u.size} bytes).`);
   const ext = (path.extname(u.name).toLowerCase().match(/^\.[a-z0-9]{1,5}$/) || [''])[0];
   const file = `${u.id}${ext}`;
   fs.renameSync(path.join(PARTIAL_DIR, u.id), assetPath(file));
   db.prepare('DELETE FROM uploads WHERE id = ?').run(u.id);
-  const r = db.prepare('INSERT INTO assets (uploader_id, kind, original_name, original_file, mime, size, note, location) VALUES (?,?,?,?,?,?,?,?)')
+  const r = db.prepare('INSERT INTO assets (uploader_id, kind, original_name, original_file, mime, size, note, location, folder) VALUES (?,?,?,?,?,?,?,?,?)')
     .run(req.user.id, u.mime.startsWith('video/') ? 'video' : 'image', u.name, file, u.mime, u.size,
-      String(req.body.note || '').slice(0, 2000), String(req.body.location || '').slice(0, 200));
+      String(req.body.note || '').slice(0, 2000), String(req.body.location || '').slice(0, 200), cleanFolder(req.body.folder));
   const id = Number(r.lastInsertRowid);
   enqueue(id);
   res.json({ id });
@@ -358,17 +393,24 @@ app.get('/api/assets', requireUser, (req, res) => {
   if (req.query.mine === '1' || req.user.role === 'cameraman' && req.query.all !== '1') { where.push('a.uploader_id = ?'); params.push(req.user.id); }
   if (req.query.kind) { where.push('a.kind = ?'); params.push(String(req.query.kind)); }
   if (req.query.days) { where.push(`a.created_at >= datetime('now', ?)`); params.push(`-${Number(req.query.days)} days`); }
+  if (typeof req.query.folder === 'string' && req.query.folder !== '') { where.push('a.folder = ?'); params.push(req.query.folder); }
   if (req.query.q) {
-    where.push('(a.note LIKE ? OR a.location LIKE ? OR a.original_name LIKE ? OR u.name LIKE ?)');
-    params.push(...Array(4).fill(`%${req.query.q}%`));
+    where.push('(a.note LIKE ? OR a.location LIKE ? OR a.original_name LIKE ? OR u.name LIKE ? OR a.folder LIKE ?)');
+    params.push(...Array(5).fill(`%${req.query.q}%`));
   }
   res.json(db.prepare(`
-    SELECT a.id, a.kind, a.original_name, a.note, a.location, a.status, a.error, a.duration, a.size, a.created_at,
+    SELECT a.id, a.kind, a.original_name, a.note, a.location, a.folder, a.status, a.error, a.duration, a.size, a.created_at,
       a.original_file IS NOT NULL AS has_original, u.name AS uploader_name,
       (SELECT f.id FROM frames f WHERE f.asset_id = a.id ORDER BY f.custom, f.t LIMIT 1 OFFSET 0) AS thumb_frame_id,
       (SELECT COUNT(*) FROM story_assets sa WHERE sa.asset_id = a.id) AS story_count
     FROM assets a JOIN users u ON u.id = a.uploader_id
     WHERE ${where.join(' AND ')} ORDER BY a.id DESC LIMIT 200`).all(...params));
+});
+
+app.get('/api/folders', requireUser, (req, res) => {
+  const mine = req.user.role === 'cameraman' ? 'AND uploader_id = ?' : '';
+  res.json(db.prepare(`SELECT folder AS name, COUNT(*) AS count, MAX(created_at) AS updated_at FROM assets
+    WHERE folder != '' ${mine} GROUP BY folder ORDER BY MAX(id) DESC`).all(...(mine ? [req.user.id] : [])));
 });
 
 app.get('/api/assets/:id', requireUser, h(async (req, res) => {
@@ -378,8 +420,8 @@ app.get('/api/assets/:id', requireUser, h(async (req, res) => {
 app.patch('/api/assets/:id', requireUser, h(async (req, res) => {
   const a = loadAsset(req.params.id);
   if (a.uploader_id !== req.user.id && !isEditor(req.user)) throw new HttpError(403, 'Only the uploader or an editor can change this.');
-  db.prepare('UPDATE assets SET note = COALESCE(?, note), location = COALESCE(?, location) WHERE id = ?')
-    .run(req.body.note ?? null, req.body.location ?? null, a.id);
+  db.prepare('UPDATE assets SET note = COALESCE(?, note), location = COALESCE(?, location), folder = COALESCE(?, folder) WHERE id = ?')
+    .run(req.body.note ?? null, req.body.location ?? null, req.body.folder === undefined ? null : cleanFolder(req.body.folder), a.id);
   res.json({ ok: true });
 }));
 
@@ -405,7 +447,8 @@ app.get('/api/assets/:id/original', requireUser, h(async (req, res) => {
   const a = loadAsset(req.params.id);
   const file = a.original_file || a.web_file;
   if (!file) throw new HttpError(404, 'File not available.');
-  const name = a.original_file ? a.original_name : a.original_name.replace(/\.[^.]+$/, '') + path.extname(a.web_file);
+  // Camcorder MTS files are converted to MP4 on upload, so name the download after the file actually served.
+  const name = a.original_name.replace(/\.[^.]+$/, '') + path.extname(file);
   res.download(assetPath(file), name);
 }));
 
@@ -496,8 +539,11 @@ const voiceUpload = multer({
     filename: (_req, file, cb) => cb(null, crypto.randomUUID() + (path.extname(file.originalname).toLowerCase() || '.webm')),
   }),
   limits: { fileSize: 500 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => cb(/^(audio|video)\//.test(file.mimetype) ? null : new HttpError(400, 'Please choose an audio file.'), true),
+  // Phones often send voice recordings with no type or as "octet-stream"; accept by extension and let ffmpeg check.
+  fileFilter: (_req, file, cb) => cb(/^(audio|video)\//.test(file.mimetype) || AUDIO_EXTS.includes(extOf(file.originalname))
+    || /^(application\/octet-stream)?$/.test(file.mimetype) ? null : new HttpError(400, 'Please choose an audio file.'), true),
 });
+const AUDIO_EXTS = ['m4a', 'mp3', 'aac', 'wav', 'ogg', 'oga', 'opus', 'amr', '3ga', '3gp', 'caf', 'webm', 'flac', 'wma', 'mp4', 'mov', 'm4v'];
 
 app.post('/api/stories/:id/voiceover', requireWriter, (req, _res, next) => {
   try { assertEditable(req.user, loadStory(req)); next(); } catch (e) { next(e); }
@@ -507,14 +553,21 @@ app.post('/api/stories/:id/voiceover', requireWriter, (req, _res, next) => {
   const storyId = Number(req.params.id);
   const n = db.prepare("SELECT COUNT(*) AS n FROM media WHERE story_id = ? AND purpose = 'voiceover'").get(storyId).n + 1;
   let stored = f.filename, mime = f.mimetype, size = f.size;
-  const m4a = `${path.parse(f.filename).name}.m4a`;
-  try {
-    if (path.extname(f.filename) !== '.m4a' && await convertToM4a(f.path, path.join(UPLOAD_DIR, m4a))) {
+  // Convert everything to .m4a (AAC), which every phone, PC and editing app plays. A webm/ogg/amr from a phone recorder
+  // otherwise won't open in Premiere or on an iPhone.
+  const m4a = `${path.parse(f.filename).name}-voice.m4a`;
+  if (ffmpegAvailable) {
+    try {
+      await convertToM4a(f.path, path.join(UPLOAD_DIR, m4a));
       fs.rmSync(f.path, { force: true });
       stored = m4a; mime = 'audio/mp4'; size = fs.statSync(path.join(UPLOAD_DIR, m4a)).size;
+    } catch (e) {
+      fs.rmSync(f.path, { force: true });
+      fs.rmSync(path.join(UPLOAD_DIR, m4a), { force: true });
+      throw new HttpError(400, `This file has no audio we can read (${f.originalname}). Please choose a voice recording.`);
     }
-  } catch (e) {
-    console.error('Voiceover conversion failed, keeping original:', e.message);
+  } else if (!/^audio\//.test(mime)) {
+    mime = 'audio/' + (extOf(f.originalname) || 'webm');
   }
   db.prepare(`INSERT INTO media (story_id, kind, original_name, stored_name, mime, size, purpose, caption) VALUES (?,?,?,?,?,?,?,?)`)
     .run(storyId, 'audio', `voiceover-${n}${path.extname(stored)}`, stored, mime, size, 'voiceover', String(req.body.label || ''));
@@ -707,13 +760,29 @@ app.post('/api/sites/:id/test', requireRole('admin'), h(async (req, res) => {
 }));
 
 app.get('/api/settings', requireRole('admin'), (_req, res) => {
-  res.json({ journalistsCanPublish: getSetting('journalistsCanPublish', false), storage: diskUsage(), ffmpeg: ffmpegAvailable });
+  const key = getSetting('anthropicApiKey', '');
+  res.json({
+    journalistsCanPublish: getSetting('journalistsCanPublish', false), storage: diskUsage(), ffmpeg: ffmpegAvailable,
+    translation: { source: translationKeySource(), savedKeyHint: key ? `${key.slice(0, 10)}…${key.slice(-4)}` : '' },
+  });
 });
 
-app.patch('/api/settings', requireRole('admin'), (req, res) => {
+app.patch('/api/settings', requireRole('admin'), h(async (req, res) => {
   if ('journalistsCanPublish' in req.body) setSetting('journalistsCanPublish', Boolean(req.body.journalistsCanPublish));
+  if ('anthropicApiKey' in req.body) {
+    const key = String(req.body.anthropicApiKey || '').trim();
+    if (key && !/^sk-ant-[A-Za-z0-9_-]{20,}$/.test(key)) throw new HttpError(400, 'That does not look like an Anthropic API key. It should start with "sk-ant-".');
+    setSetting('anthropicApiKey', key);
+  }
   res.json({ ok: true });
-});
+}));
+
+// Translate one short Kannada sentence to check the key works end to end.
+app.post('/api/settings/test-translation', requireRole('admin'), h(async (_req, res) => {
+  if (!translationAvailable()) throw new HttpError(400, 'Add an API key first.');
+  const r = await translate({ title: 'ಬೆಳಗಾವಿಯಲ್ಲಿ ಮಳೆ', summary: '', body: 'ಬೆಳಗಾವಿ ನಗರದಲ್ಲಿ ಸೋಮವಾರ ಭಾರಿ ಮಳೆಯಾಗಿದೆ.', sourceLang: 'kn' });
+  res.json({ message: `Translation works: "${r.title}" — ${r.body}` });
+}));
 
 app.post('/api/stories/:id/publish', requireWriter, h(async (req, res) => {
   if (!canPublish(req.user)) throw new HttpError(403, 'Only editors can publish. Submit the story for review instead.');

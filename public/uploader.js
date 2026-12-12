@@ -1,9 +1,10 @@
 // Resumable uploads for phones on patchy mobile data.
-// Files go up in 8 MB chunks; after a network drop the upload resumes from the last chunk the
-// server confirmed. If the page is closed, choosing the same file again continues where it stopped.
+// Files go up in 8 MB chunks; after a network drop the upload resumes with the chunks the server
+// doesn't have yet. If the page is closed, choosing the same file again continues where it stopped.
 import { api } from './lib.js';
 
-const CHUNK = 8 * 1024 * 1024;
+// Chunks go up three at a time: on mobile data and through tunnels that is much faster than one by one.
+const PARALLEL = 3;
 const STORE = 'nd-uploads';
 
 const fileKey = (f) => `${f.name}|${f.size}|${f.lastModified}`;
@@ -70,29 +71,16 @@ export class UploadQueue {
   }
 
   async upload(item) {
-    const { file } = item;
     item.status = 'uploading';
     this.onChange();
     let failures = 0;
     for (;;) {
       try {
-        const id = await this.session(item);
-        while (item.sent < file.size) {
-          const res = await fetch(`/api/uploads/${id}`, {
-            method: 'PUT',
-            headers: { 'Upload-Offset': String(item.sent), 'Content-Type': 'application/octet-stream' },
-            body: file.slice(item.sent, item.sent + CHUNK),
-          });
-          const data = await res.json().catch(() => ({}));
-          if (res.status === 409) { item.sent = data.received; continue; }
-          if (res.status === 404) { remember(item.key, null); item.uploadId = null; item.sent = 0; throw new Error('restart'); }
-          if (!res.ok) { const e = new Error(data.error || `Upload failed (${res.status})`); e.fatal = res.status < 500; throw e; }
-          item.sent = data.received;
-          item.status = 'uploading';
-          failures = 0;
-          this.onChange();
-        }
-        const done = await api(`/uploads/${id}/complete`, { method: 'POST', body: { note: item.note, location: item.location } });
+        const status = await this.session(item);
+        await this.sendChunks(item, status);
+        const done = await api(`/uploads/${status.id}/complete`, {
+          method: 'POST', body: { note: item.note, location: item.location, folder: item.folder },
+        });
         remember(item.key, null);
         item.assetId = done.id;
         item.status = 'done';
@@ -100,7 +88,7 @@ export class UploadQueue {
         return;
       } catch (e) {
         if (e.fatal) { item.status = 'error'; item.error = e.message; this.onChange(); return; }
-        if (e.message === 'restart') continue;
+        if (e.restart) { item.uploadId = null; continue; }
         // Network problem: wait and try again, forever, backing off up to 30 s.
         failures++;
         item.status = 'retrying';
@@ -113,35 +101,69 @@ export class UploadQueue {
     }
   }
 
-  /** Reuse the server-side upload if this file was started before, else create one. */
-  async session(item) {
-    if (!item.uploadId) {
-      const previous = remembered()[item.key];
-      if (previous) {
+  /** Send the chunks the server doesn't have yet, PARALLEL at a time. Throws on the first failure. */
+  async sendChunks(item, status) {
+    const { file } = item;
+    const total = Math.ceil(file.size / status.chunkSize);
+    const have = new Set(status.chunks);
+    const pending = [];
+    for (let i = 0; i < total; i++) if (!have.has(i)) pending.push(i);
+    item.sent = status.received;
+    this.onChange();
+    let failed = null;
+    const worker = async () => {
+      while (pending.length && !failed) {
+        const idx = pending.shift();
+        const start = idx * status.chunkSize;
+        const blob = file.slice(start, Math.min(start + status.chunkSize, file.size));
         try {
-          const s = await api(`/uploads/${previous}`);
-          item.uploadId = previous;
-          item.sent = s.received;
-          return previous;
-        } catch { remember(item.key, null); }
+          const res = await fetch(`/api/uploads/${status.id}?chunk=${idx}`, {
+            method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: blob,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 404) { remember(item.key, null); throw Object.assign(new Error('Upload expired'), { restart: true }); }
+          if (!res.ok) throw Object.assign(new Error(data.error || `Upload failed (${res.status})`), { fatal: res.status < 500 && res.status !== 408 && res.status !== 429 });
+          item.sent += blob.size;
+          item.status = 'uploading';
+          this.onChange();
+        } catch (e) {
+          failed ??= e;
+        }
       }
+    };
+    await Promise.all(Array.from({ length: Math.min(PARALLEL, pending.length) }, worker));
+    if (failed) throw failed;
+  }
+
+  /** The server's view of this upload: reuse one started earlier (even before a page reload), else create it. */
+  async session(item) {
+    const existing = item.uploadId || remembered()[item.key];
+    if (existing) {
       try {
-        const s = await api('/uploads', { method: 'POST', body: { name: item.file.name, size: item.file.size, mime: item.file.type || guessType(item.file.name) } });
-        item.uploadId = s.id;
-        item.sent = 0;
-        remember(item.key, s.id);
+        const s = await api(`/uploads/${existing}`);
+        item.uploadId = existing;
+        return s;
       } catch (e) {
-        // A rejected file (wrong type, too big) is not worth retrying.
-        if (navigator.onLine && !/fetch|network/i.test(e.message)) e.fatal = true;
-        throw e;
+        if (!/not found/i.test(e.message)) throw e; // network trouble: retry later
+        remember(item.key, null);
       }
     }
-    return item.uploadId;
+    try {
+      const s = await api('/uploads', { method: 'POST', body: { name: item.file.name, size: item.file.size, mime: item.file.type || guessType(item.file.name) } });
+      item.uploadId = s.id;
+      remember(item.key, s.id);
+      return s;
+    } catch (e) {
+      // A rejected file (wrong type, too big) is not worth retrying.
+      if (navigator.onLine && !/fetch|network/i.test(e.message)) e.fatal = true;
+      throw e;
+    }
   }
 }
 
 function guessType(name) {
   const ext = name.split('.').pop().toLowerCase();
   return { mp4: 'video/mp4', mov: 'video/quicktime', m4v: 'video/mp4', '3gp': 'video/3gpp', mkv: 'video/x-matroska', webm: 'video/webm',
+    mts: 'video/mp2t', m2ts: 'video/mp2t', ts: 'video/mp2t', avi: 'video/x-msvideo', wmv: 'video/x-ms-wmv', mpg: 'video/mpeg', mpeg: 'video/mpeg', mxf: 'video/mxf',
     jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', heic: 'image/heic', heif: 'image/heif', webp: 'image/webp' }[ext] || '';
 }

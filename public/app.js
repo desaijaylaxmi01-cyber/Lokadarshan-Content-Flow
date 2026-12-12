@@ -200,7 +200,7 @@ async function renderEditor(id) {
           </section>
           <section class="card lang-panel en stack">
             <div class="panel-head"><h2>English version</h2>
-              <button class="primary" id="btn-translate" ${locked ? 'disabled' : ''} title="${me.translationAvailable ? '' : 'Translation not configured on the server'}">Translate to English</button></div>
+              <button class="primary" id="btn-translate" ${locked ? 'disabled' : ''} title="${me.translationAvailable ? '' : 'Translation not set up yet (Admin → English translation)'}">Translate to English</button></div>
             <div class="hint" id="tr-state">${story.translated_at ? 'Auto-translated ' + fmtDate(story.translated_at) + ' — review and edit before publishing.' : 'Click “Translate to English”, then review the text. You can also type it yourself.'}</div>
             <div><label>English headline</label><input type="text" data-f="en_title" value="${esc(story.en_title)}" ${ro}></div>
             <div><label>English summary</label><textarea data-f="en_summary" rows="2" ${ro}>${esc(story.en_summary)}</textarea></div>
@@ -316,7 +316,7 @@ ${v('body') ? '\nMy draft so far:\n' + v('body') : ''}`, 'Prompt copied — past
 
   document.getElementById('btn-translate').onclick = async (e) => {
     const btn = e.currentTarget;
-    if (!me.translationAvailable) return toast('Translation is not configured. Ask the admin to set ANTHROPIC_API_KEY on the server.', true);
+    if (!me.translationAvailable) return toast('Translation is not set up yet. An admin can add the API key in Admin → English translation.', true);
     const hasEnglish = $app.querySelector('[data-f=en_body]').value.trim();
     if (hasEnglish && !confirm('Replace the current English text with a fresh translation?')) return;
     await flush(id);
@@ -495,6 +495,23 @@ async function renderAdmin() {
   $app.innerHTML = `
     <div class="page-head"><h1>Admin</h1></div>
     <div class="stack">
+      <section class="card stack" id="translation-card">
+        <h2>English translation</h2>
+        ${{
+          env: '<div class="result ok">✓ Set up on the server (in the <code>.env</code> file).</div>',
+          admin: `<div class="result ok">✓ API key saved: <code>${esc(settings.translation.savedKeyHint)}</code></div>`,
+          none: '<div class="note">Not set up yet: "Translate to English" won\'t work until you add an Anthropic API key.</div>',
+        }[settings.translation.source]}
+        ${settings.translation.source === 'env' ? '' : `
+          <p class="hint" style="margin:0">Get a key at <strong>console.anthropic.com</strong> → <strong>API Keys</strong> → <strong>Create Key</strong>
+            (add a little credit under <strong>Billing</strong> first). Copy the key, which starts with <code>sk-ant-</code>, and paste it here.</p>
+          <div class="row"><input class="grow" type="password" id="api-key" placeholder="sk-ant-…" autocomplete="off">
+            <button class="primary" id="btn-save-key">Save key</button>
+            ${settings.translation.source === 'admin' ? '<button class="link danger" id="btn-remove-key">Remove</button>' : ''}</div>`}
+        ${settings.translation.source === 'none' ? '' : '<div class="row"><button id="btn-test-translation">Test translation</button></div>'}
+        <div id="translation-result"></div>
+      </section>
+
       <section class="card stack">
         <h2>Websites &amp; CRM connections</h2>
         <p class="hint" style="margin:0"><strong>Test mode</strong> saves what would be sent into <code>data/outbox/</code> without touching the live site.
@@ -593,6 +610,32 @@ async function renderAdmin() {
     const body = Object.fromEntries(new FormData(e.target));
     await guard(e.submitter, async () => { await api('/users', { method: 'POST', body }); toast('Person added'); renderAdmin(); });
   };
+
+  document.getElementById('btn-save-key')?.addEventListener('click', (e) => guard(e.currentTarget, async () => {
+    const key = document.getElementById('api-key').value.trim();
+    if (!key) return toast('Paste the API key first.', true);
+    await api('/settings', { method: 'PATCH', body: { anthropicApiKey: key } });
+    me = await api('/me');
+    toast('API key saved');
+    await renderAdmin();
+    document.getElementById('btn-test-translation')?.click();
+  }));
+  document.getElementById('btn-remove-key')?.addEventListener('click', (e) => {
+    if (!confirm('Remove the saved API key? Translation will stop working.')) return;
+    guard(e.currentTarget, async () => { await api('/settings', { method: 'PATCH', body: { anthropicApiKey: '' } }); me = await api('/me'); renderAdmin(); });
+  });
+  document.getElementById('btn-test-translation')?.addEventListener('click', async (e) => {
+    const out = document.getElementById('translation-result');
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    out.innerHTML = '<div class="hint">Translating a test sentence…</div>';
+    try {
+      const r = await api('/settings/test-translation', { method: 'POST' });
+      out.innerHTML = `<div class="result ok">${esc(r.message)}</div>`;
+    } catch (err) {
+      out.innerHTML = `<div class="result fail">${esc(err.message)}</div>`;
+    } finally { btn.disabled = false; }
+  });
 
   document.getElementById('jcp').onchange = async (e) => {
     await guard(null, async () => {

@@ -34,26 +34,27 @@ const waitReady = async (id) => {
   throw new Error('processing timed out');
 };
 
-async function uploadFile(cookie, file, mime, note) {
+async function uploadFile(cookie, file, mime, note, extra = {}) {
   const data = fs.readFileSync(file);
   const { body: init } = await call(cookie, '/uploads', 'POST', { name: path.basename(file), size: data.length, mime });
-  const chunk = Math.ceil(data.length / 3);
-  let offset = 0;
-  for (let i = 0; offset < data.length; i++) {
-    const res = await fetch(`${base}/uploads/${init.id}`, {
-      method: 'PUT', headers: { cookie, 'Upload-Offset': String(offset), 'Content-Type': 'application/octet-stream' },
-      body: data.subarray(offset, offset + chunk),
-    });
-    assert.equal(res.status, 200);
-    offset = (await res.json()).received;
-    if (i === 0) {
-      // Simulate a dropped connection: client resends from a stale offset, server says where to resume.
-      const stale = await fetch(`${base}/uploads/${init.id}`, { method: 'PUT', headers: { cookie, 'Upload-Offset': '0' }, body: data.subarray(0, 10) });
-      assert.equal(stale.status, 409);
-      assert.equal((await call(cookie, `/uploads/${init.id}`)).body.received, offset);
-    }
+  assert.ok(init.id, JSON.stringify(init));
+  const total = Math.ceil(data.length / init.chunkSize);
+  const put = (idx) => fetch(`${base}/uploads/${init.id}?chunk=${idx}`, {
+    method: 'PUT', headers: { cookie, 'Content-Type': 'application/octet-stream' },
+    body: data.subarray(idx * init.chunkSize, (idx + 1) * init.chunkSize),
+  });
+  // Chunks arrive out of order and in parallel, the way the phone sends them.
+  const order = [...Array(total).keys()].reverse();
+  const first = order.shift();
+  assert.equal((await put(first)).status, 200);
+  // Simulate a dropped connection: the client asks which chunks arrived and resends one anyway.
+  assert.deepEqual((await call(cookie, `/uploads/${init.id}`)).body.chunks, [first]);
+  assert.equal((await put(first)).status, 200);
+  if (total > 1) {
+    assert.equal((await call(cookie, `/uploads/${init.id}/complete`, 'POST', {})).status, 400, 'incomplete upload must be refused');
   }
-  const { body } = await call(cookie, `/uploads/${init.id}/complete`, 'POST', { note, location: 'Gokak' });
+  for (const r of await Promise.all(order.map(put))) assert.equal(r.status, 200);
+  const { body } = await call(cookie, `/uploads/${init.id}/complete`, 'POST', { note, location: 'Gokak', ...extra });
   return body.id;
 }
 

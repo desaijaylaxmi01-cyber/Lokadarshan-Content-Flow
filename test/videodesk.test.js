@@ -56,7 +56,9 @@ test('full video desk flow', { skip: !hasFfmpeg && 'ffmpeg not installed' }, asy
   spawnSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=25:duration=4', '-c:v', 'libx264', '-preset', 'ultrafast', tmp('clip.mp4')]);
   const data = fs.readFileSync(tmp('clip.mp4'));
   const { body: up } = await call(reporter, '/uploads', 'POST', { name: 'clip.mp4', size: data.length, mime: 'video/mp4' });
-  await fetch(`${base}/uploads/${up.id}`, { method: 'PUT', headers: { cookie: reporter, 'Upload-Offset': '0' }, body: data });
+  for (let i = 0; i * up.chunkSize < data.length; i++) {
+    await fetch(`${base}/uploads/${up.id}?chunk=${i}`, { method: 'PUT', headers: { cookie: reporter }, body: data.subarray(i * up.chunkSize, (i + 1) * up.chunkSize) });
+  }
   const { body: { id: assetId } } = await call(reporter, `/uploads/${up.id}/complete`, 'POST', { note: 'Gokak falls', location: 'Gokak' });
   for (let i = 0; i < 100 && (await call(reporter, `/assets/${assetId}`)).body.status === 'processing'; i++) await new Promise((r) => setTimeout(r, 100));
 

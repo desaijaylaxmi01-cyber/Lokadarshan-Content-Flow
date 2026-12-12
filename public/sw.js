@@ -1,6 +1,6 @@
 // Makes Newsdesk installable and opens the app shell even on a weak connection.
 // API calls and uploads always go to the network.
-const CACHE = 'newsdesk-v3';
+const CACHE = 'newsdesk-v4';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/lib.js', '/library.js', '/uploader.js', '/videodesk.js', '/icon.svg', '/manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {

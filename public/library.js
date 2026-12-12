@@ -2,6 +2,14 @@
 import { esc, api, toast, fmtSize, fmtDate, fmtDuration, guard, modal } from './lib.js';
 import { UploadQueue } from './uploader.js';
 
+// Camcorder and other video types that some computers don't label as video, so pickers would hide them.
+const VIDEO_ACCEPT = 'video/*,.mts,.MTS,.m2ts,.M2TS,.ts,.avi,.mkv,.wmv,.mpg,.mpeg,.mxf,.3gp';
+const MEDIA_FILE = /\.(mp4|mov|m4v|mts|m2ts|ts|avi|mkv|wmv|flv|mpg|mpeg|3gp|webm|mxf|jpe?g|png|heic|heif|webp|gif)$/i;
+
+async function folderOptions() {
+  try { return await api('/folders'); } catch { return []; }
+}
+
 const thumbUrl = (a) => a.kind === 'image' ? `/api/assets/${a.id}/web` : a.thumb_frame_id ? `/api/frames/${a.thumb_frame_id}/file` : '';
 
 function assetCard(a, { action = '' } = {}) {
@@ -14,7 +22,7 @@ function assetCard(a, { action = '' } = {}) {
       ${a.story_count ? `<span class="asset-used">Used ×${a.story_count}</span>` : ''}</div>
     <div class="asset-info">
       <div class="asset-note">${esc(a.note || a.original_name)}</div>
-      <div class="hint">${a.location ? '📍 ' + esc(a.location) + ' · ' : ''}${esc(a.uploader_name)} · ${fmtDate(a.created_at)}</div>
+      <div class="hint">${a.folder ? '📁 ' + esc(a.folder) + ' · ' : ''}${a.location ? '📍 ' + esc(a.location) + ' · ' : ''}${esc(a.uploader_name)} · ${fmtDate(a.created_at)}</div>
       ${action}
     </div></div>`;
 }
@@ -26,8 +34,8 @@ window.addEventListener('beforeunload', (e) => { if (queue?.busy) e.preventDefau
 
 export function renderUpload($app) {
   queue ??= new UploadQueue(() => drawQueue());
-  let lastPlace = '';
-  try { lastPlace = localStorage.getItem('nd-place') || ''; } catch {}
+  let lastPlace = '', lastFolder = '';
+  try { lastPlace = localStorage.getItem('nd-place') || ''; lastFolder = localStorage.getItem('nd-folder') || ''; } catch {}
 
   $app.innerHTML = `
     <div class="upload-page stack">
@@ -36,11 +44,16 @@ export function renderUpload($app) {
         <div><label for="up-note">What is this news? <span class="hint">(one line, Kannada or English)</span></label>
           <textarea id="up-note" rows="2" placeholder="ಉದಾ: ಗೋಕಾಕ ಜಲಪಾತಕ್ಕೆ ಪ್ರವಾಸಿಗರ ದಂಡು"></textarea></div>
         <div><label for="up-place">Place</label><input type="text" id="up-place" value="${esc(lastPlace)}" placeholder="e.g. Belagavi, Gokak, Chikkodi"></div>
+        <div><label for="up-folder">Folder <span class="hint">(optional: pick one or type a new name)</span></label>
+          <input type="text" id="up-folder" list="up-folders" value="${esc(lastFolder)}" placeholder="e.g. Gokak Falls 12 Dec, Assembly session" autocomplete="off">
+          <datalist id="up-folders"></datalist></div>
         <div class="capture-buttons">
           <label class="capture-btn primary-capture">🎥<span>Record video</span><input type="file" accept="video/*" capture="environment" hidden></label>
           <label class="capture-btn">📷<span>Take photo</span><input type="file" accept="image/*" capture="environment" hidden></label>
-          <label class="capture-btn">🖼️<span>From gallery</span><input type="file" accept="video/*,image/*" multiple hidden></label>
+          <label class="capture-btn">🖼️<span>From gallery</span><input type="file" accept="${VIDEO_ACCEPT},image/*" multiple hidden></label>
         </div>
+        <label class="btn folder-upload">📁 Upload a whole folder <span class="hint">(from a computer, e.g. a camera SD card)</span>
+          <input type="file" id="up-dir" webkitdirectory multiple hidden></label>
         <p class="hint" style="margin:0">Keep this screen open while uploading. If the signal drops, the upload waits and continues by itself.</p>
       </section>
       <section id="queue" class="stack"></section>
@@ -50,16 +63,34 @@ export function renderUpload($app) {
       </section>
     </div>`;
 
+  const details = (folderFallback = '') => {
+    const note = document.getElementById('up-note').value.trim();
+    const location = document.getElementById('up-place').value.trim();
+    const folder = document.getElementById('up-folder').value.trim() || folderFallback;
+    try { localStorage.setItem('nd-place', location); localStorage.setItem('nd-folder', folder); } catch {}
+    return { note, location, folder };
+  };
   for (const input of $app.querySelectorAll('.capture-btn input')) {
     input.onchange = () => {
       if (!input.files.length) return;
-      const note = document.getElementById('up-note').value.trim();
-      const location = document.getElementById('up-place').value.trim();
-      try { localStorage.setItem('nd-place', location); } catch {}
-      queue.add([...input.files], { note, location });
+      queue.add([...input.files], details());
       input.value = '';
     };
   }
+  // A whole folder: send only the videos and photos (camera cards also hold index files), named after the folder.
+  document.getElementById('up-dir').onchange = (e) => {
+    const all = [...e.target.files];
+    const media = all.filter((f) => MEDIA_FILE.test(f.name) && !f.name.startsWith('.'));
+    e.target.value = '';
+    if (!media.length) return toast('No videos or photos found in that folder.', true);
+    const topFolder = (all[0].webkitRelativePath || '').split('/')[0];
+    if (!confirm(`Upload ${media.length} video/photo file(s) from "${topFolder}"?`)) return;
+    queue.add(media, details(topFolder));
+  };
+  folderOptions().then((list) => {
+    const dl = document.getElementById('up-folders');
+    if (dl) dl.innerHTML = list.map((f) => `<option value="${esc(f.name)}">`).join('');
+  });
   document.getElementById('refresh-mine').onclick = loadMine;
   drawQueue();
   loadMine();
@@ -100,7 +131,7 @@ async function loadMine() {
 
 // ---------- Library ----------
 
-const libState = { q: '', days: '2', kind: '' };
+const libState = { q: '', days: '2', kind: '', folder: '' };
 
 export function renderLibrary($app, me) {
   $app.innerHTML = `
@@ -117,6 +148,8 @@ function libraryFilters() {
     <select data-lf="days" style="width:auto">
       ${[['1', 'Today'], ['2', 'Last 2 days'], ['7', 'Last 7 days'], ['', 'All']].map(([v, l]) => `<option value="${v}" ${libState.days === v ? 'selected' : ''}>${l}</option>`).join('')}
     </select>
+    <select data-lf="folder" style="width:auto"><option value="">📁 All folders</option>
+      ${libState.folder ? `<option value="${esc(libState.folder)}" selected>📁 ${esc(libState.folder)}</option>` : ''}</select>
     <select data-lf="kind" style="width:auto">
       ${[['', 'Videos & photos'], ['video', 'Videos'], ['image', 'Photos']].map(([v, l]) => `<option value="${v}" ${libState.kind === v ? 'selected' : ''}>${l}</option>`).join('')}
     </select></div>`;
@@ -126,15 +159,27 @@ function bindFilters(root, reload) {
   for (const el of root.querySelectorAll('[data-lf]')) {
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       libState[el.dataset.lf] = el.value;
+      // Opening a folder shows everything in it, whatever the date.
+      if (el.dataset.lf === 'folder' && el.value) {
+        libState.days = '';
+        const days = root.querySelector('[data-lf=days]');
+        if (days) days.value = '';
+      }
       clearTimeout(bindFilters.t);
       bindFilters.t = setTimeout(reload, 250);
     });
   }
+  const folderSelect = root.querySelector('[data-lf=folder]');
+  folderOptions().then((list) => {
+    if (!folderSelect || !document.body.contains(folderSelect)) return;
+    folderSelect.innerHTML = '<option value="">📁 All folders</option>' + list.map((f) =>
+      `<option value="${esc(f.name)}" ${f.name === libState.folder ? 'selected' : ''}>📁 ${esc(f.name)} (${f.count})</option>`).join('');
+  });
   reload();
 }
 
 async function loadLibrary(el, onOpen, linked = new Set()) {
-  const qs = new URLSearchParams({ q: libState.q, days: libState.days, kind: libState.kind, all: '1' });
+  const qs = new URLSearchParams({ q: libState.q, days: libState.days, kind: libState.kind, folder: libState.folder, all: '1' });
   const list = await api('/assets?' + qs);
   if (!document.body.contains(el)) return;
   el.innerHTML = list.length
@@ -154,16 +199,18 @@ async function openAsset(id, { me, onChange } = {}) {
     ${a.frames.length ? `<div class="frame-strip">${a.frames.map((f) => `<img src="/api/frames/${f.id}/file" alt="" loading="lazy">`).join('')}</div>` : ''}
     <div><label>Note</label><textarea data-note rows="2">${esc(a.note)}</textarea></div>
     <div><label>Place</label><input type="text" data-place value="${esc(a.location)}"></div>
+    <div><label>Folder</label><input type="text" data-folder list="asset-folders" value="${esc(a.folder)}" autocomplete="off"><datalist id="asset-folders"></datalist></div>
     <div class="hint">${esc(a.uploader_name)} · ${fmtDate(a.created_at)} · ${esc(a.original_name)} (${fmtSize(a.size)})</div>
     <div class="row">
-      <button data-save>Save note</button>
+      <button data-save>Save details</button>
       <a class="btn" href="/api/assets/${a.id}/original" download>⬇ Download${a.original_file ? ' original' : ''}</a>
       ${writer ? '<button class="primary" data-story>Start a story with this</button>' : ''}
       <button class="link danger" data-delete>Delete</button>
     </div></div>`);
   d.querySelector('[data-close]').onclick = () => d.close();
+  folderOptions().then((list) => { d.querySelector('#asset-folders').innerHTML = list.map((f) => `<option value="${esc(f.name)}">`).join(''); });
   d.querySelector('[data-save]').onclick = (e) => guard(e.currentTarget, async () => {
-    await api(`/assets/${id}`, { method: 'PATCH', body: { note: d.querySelector('[data-note]').value, location: d.querySelector('[data-place]').value } });
+    await api(`/assets/${id}`, { method: 'PATCH', body: { note: d.querySelector('[data-note]').value, location: d.querySelector('[data-place]').value, folder: d.querySelector('[data-folder]').value } });
     toast('Saved'); onChange?.();
   });
   d.querySelector('[data-delete]').onclick = (e) => {

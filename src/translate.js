@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
+import { getSetting } from './db.js';
 
 export const LANGUAGES = { kn: 'Kannada', mr: 'Marathi', hi: 'Hindi', ur: 'Urdu', kok: 'Konkani', en: 'English' };
 
@@ -25,14 +26,40 @@ const SCHEMA = {
   additionalProperties: false,
 };
 
-let client;
+// The key comes from the server's .env file, or from Admin → English translation (saved in the database).
+const savedKey = () => getSetting('anthropicApiKey', '');
 
-export function translationAvailable() {
-  return Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN);
+export function translationKeySource() {
+  if (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN) return 'env';
+  return savedKey() ? 'admin' : 'none';
+}
+
+export const translationAvailable = () => translationKeySource() !== 'none';
+
+let client, clientKey;
+function getClient() {
+  const key = process.env.ANTHROPIC_API_KEY || savedKey();
+  if (!client || clientKey !== key) {
+    client = key ? new Anthropic({ apiKey: key }) : new Anthropic();
+    clientKey = key;
+  }
+  return client;
+}
+
+/** A message a newsroom user can act on, for errors from the Claude API; null for anything else. */
+export function describeApiError(e) {
+  const detail = e?.error?.error?.message || e?.message || '';
+  if (e instanceof Anthropic.AuthenticationError) return 'The Anthropic API key was rejected. Check it in Admin → English translation.';
+  if (e instanceof Anthropic.PermissionDeniedError) return `This API key is not allowed to translate: ${detail}`;
+  if (e instanceof Anthropic.RateLimitError) return 'Too many translations at the same time. Wait a minute and try again.';
+  if (e instanceof Anthropic.BadRequestError) return `Translation was refused: ${detail}`; // e.g. credit balance too low
+  if (e instanceof Anthropic.APIConnectionError) return "Couldn't reach the translation service. Check this computer's internet connection.";
+  if (e instanceof Anthropic.APIError) return `The translation service had a problem (${e.status ?? 'error'}). Try again in a minute.`;
+  return null;
 }
 
 export async function translateStory({ title, summary, body, sourceLang }) {
-  client ??= new Anthropic();
+  const client = getClient();
   const language = LANGUAGES[sourceLang] || 'the source language';
   const stream = client.beta.messages.stream({
     model: MODEL,

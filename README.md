@@ -2,7 +2,7 @@
 
 A phone-first web app for the Lokadarshan News and Belagavi Insider newsroom. Staff can install it on their home screen like an app.
 
-1. **Cameramen** open *Upload*, then record a video, take a photo or pick from the gallery, adding a one-line note and the place. Uploads go up in 8 MB pieces. If the signal drops, the upload waits and continues by itself, and the screen stays awake until it finishes.
+1. **Cameramen** open *Upload*, then record a video, take a photo or pick from the gallery, adding a one-line note, the place and optionally a **folder**. On a computer, **Upload a whole folder** sends every video and photo in it, for example a camcorder SD card. Camcorder `.MTS` (AVCHD) and other formats PCs can't open are converted to MP4 without losing quality. Uploads go up in 8 MB pieces, three at a time. If the signal drops, the upload waits and continues by itself, and the screen stays awake until it finishes.
 2. **The server** compresses each video to a 720p web version and takes **10 screenshots** from it. Camera originals are deleted after `ORIGINAL_RETENTION_DAYS` (7 by default); web versions are kept.
 3. **Reporters** open the *Media library*, tag the right video for the story, and tap the best screenshot as the main photo. They can also pause the video and use that exact moment. They write or paste the **headline and script**; *Copy a ready-made prompt* builds a prompt for ChatGPT, Gemini or Claude from the cameraman's notes. Then they add the **Instagram caption, keywords and hashtags**.
 4. **Translate to English** with one click (Claude), then review the result.
@@ -26,7 +26,9 @@ Roles: **cameraman** (upload only), **journalist**, **video_editor** (video desk
 
 **Mac:** double-click **`start-mac.command`** (if macOS blocks it: right-click → Open). It needs Node.js 22+ from nodejs.org. ffmpeg is installed with Homebrew if available.
 
-Keep the black window open while people use Newsdesk; closing it stops the app. Everything, including the database and uploaded videos, is stored in the `data` folder next to the start file, so back that folder up. For English translation, open the `.env` file in Notepad and paste your key after `ANTHROPIC_API_KEY=`, then restart.
+**To update to a newer version on a Mac:** stop Newsdesk (Control + C in its window), double-click **`update-mac.command`**, then start it again. Your `data` folder and `.env` are kept.
+
+Keep the black window open while people use Newsdesk; closing it stops the app. Everything, including the database and uploaded videos, is stored in the `data` folder next to the start file, so back that folder up. For English translation, paste an Anthropic API key in **Admin → English translation** and click **Test translation** (or put it in `.env` after `ANTHROPIC_API_KEY=`).
 
 Limitations of a local copy: only people on the same Wi-Fi can reach it, it stops when the computer is off or asleep, and phones cannot record voiceovers in the browser without https (reporters upload a recording from their voice recorder app instead). For field staff, use the server install below.
 

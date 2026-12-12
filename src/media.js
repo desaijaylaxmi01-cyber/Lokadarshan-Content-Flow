@@ -45,6 +45,26 @@ export async function grabFrame(assetId, videoFile, t, custom = false) {
   return Number(r.lastInsertRowid);
 }
 
+// Containers that Macs, Windows and editing apps often can't open (camcorder .MTS especially).
+// These become MP4 on upload; the camcorder file is then removed, since the MP4 holds the same picture.
+const CONVERT_TO_MP4 = new Set(['.mts', '.m2ts', '.ts', '.avi', '.mkv', '.wmv', '.flv', '.mpg', '.mpeg', '.3gp', '.webm', '.mxf']);
+
+async function editReadyMp4(a) {
+  if (!CONVERT_TO_MP4.has(path.extname(a.original_file).toLowerCase())) return a.original_file;
+  const src = assetPath(a.original_file);
+  const out = `${path.parse(a.original_file).name}.mp4`;
+  const common = ['-y', '-i', src, '-map', '0:v:0', '-map', '0:a?', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart'];
+  try {
+    // Same video stream in an MP4 box: takes seconds and loses nothing when the camera recorded H.264 (AVCHD does).
+    await run('ffmpeg', [...common, '-c:v', 'copy', assetPath(out)]);
+  } catch {
+    await run('ffmpeg', [...common, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', assetPath(out)]);
+  }
+  fs.rmSync(src, { force: true });
+  db.prepare(`UPDATE assets SET original_file = ?, mime = 'video/mp4', size = ? WHERE id = ?`).run(out, fs.statSync(assetPath(out)).size, a.id);
+  return out;
+}
+
 async function processAsset(id) {
   const a = db.prepare('SELECT * FROM assets WHERE id = ?').get(id);
   if (!a || a.status !== 'processing') return;
@@ -61,8 +81,10 @@ async function processAsset(id) {
         .run(web, fs.statSync(assetPath(web)).size, id);
       return;
     }
+    const source = await editReadyMp4(a);
     const web = `${base}-web.mp4`;
-    await run('ffmpeg', ['-y', '-i', assetPath(a.original_file), '-vf', SCALE, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26',
+    // yadif only touches frames marked interlaced (1080i camcorder footage), so progressive phone video is unchanged.
+    await run('ffmpeg', ['-y', '-i', assetPath(source), '-vf', `yadif=deint=interlaced,${SCALE}`, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26',
       '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', assetPath(web)]);
     const duration = await probeDuration(assetPath(web));
     const n = duration >= FRAME_COUNT ? FRAME_COUNT : Math.max(1, Math.ceil(duration));
