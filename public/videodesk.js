@@ -31,6 +31,7 @@ export function renderVoiceover(el, story, locked, onChange) {
       <button class="primary" data-rec>● Record</button>
       <label class="btn" style="margin:0">⬆ Upload audio<input type="file" accept="${AUDIO_ACCEPT}" hidden data-file></label>
       <span class="rec-state hint" data-state></span></div>
+      <div class="voice-pending" data-pending hidden></div>
       <details class="hint"><summary>Recorded in another app?</summary>
         ${iphone ? 'iPhone Voice Memos: open the recording, tap ⋯ → <strong>Save to Files</strong>. Then tap <strong>Upload audio</strong> → <strong>Browse</strong> and pick it.'
           : 'Tap <strong>Upload audio</strong> and pick the recording (look in <strong>Recordings</strong>, <strong>Music/Audio</strong> or <strong>WhatsApp Audio</strong>).'}
@@ -44,25 +45,64 @@ export function renderVoiceover(el, story, locked, onChange) {
       </div>`).join('') : '<div class="hint">No voiceover yet.</div>'}</div>`;
 
   const state = el.querySelector('[data-state]');
-  const send = async (blob, name) => {
+  const pending = el.querySelector('[data-pending]');
+
+  // Step 2 of the upload: the chosen file or new recording, with a preview, an Upload button and a progress bar.
+  const showPending = (blob, name, { autoStart = false } = {}) => {
+    pending.hidden = false;
+    pending.innerHTML = `
+      <div><strong>📎 ${esc(name)}</strong> <span class="hint">${fmtSize(blob.size)}</span></div>
+      <audio controls src="${URL.createObjectURL(blob)}"></audio>
+      <div class="progress" hidden><div></div></div>
+      <div class="hint" data-msg>Listen if you like, then tap <strong>Upload voiceover</strong>.</div>
+      <div class="row"><button class="primary" data-go>⬆ Upload voiceover</button><button class="link" data-cancel>Cancel</button></div>`;
+    pending.querySelector('[data-cancel]').onclick = () => { pending.hidden = true; pending.innerHTML = ''; };
+    pending.querySelector('[data-go]').onclick = () => upload(blob, name);
+    pending.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    if (autoStart) upload(blob, name);
+  };
+
+  // Step 3: send it, showing progress; the server then converts it to .m4a.
+  const upload = (blob, name) => {
+    const bar = pending.querySelector('.progress');
+    const msg = pending.querySelector('[data-msg]');
+    const buttons = pending.querySelector('.row');
+    buttons.hidden = true;
+    bar.hidden = false;
+    msg.textContent = 'Uploading… 0%';
     const form = new FormData();
     form.append('file', blob, name);
-    state.textContent = 'Saving voiceover…';
-    try {
-      const res = await fetch(`/api/stories/${story.id}/voiceover`, { method: 'POST', body: form });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `Could not save the voiceover (${res.status})`);
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api/stories/${story.id}/voiceover`);
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const pct = Math.round((e.loaded / e.total) * 100);
+      bar.firstElementChild.style.width = pct + '%';
+      msg.textContent = pct < 100 ? `Uploading… ${pct}%` : 'Uploaded — preparing the audio…';
+    };
+    const fail = (text) => {
+      bar.hidden = true;
+      msg.innerHTML = `<span style="color:var(--accent)">❌ ${esc(text)}</span>`;
+      buttons.hidden = false;
+      pending.querySelector('[data-go]').textContent = '↻ Try again';
+    };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status >= 400) return fail(data.error || `Could not save the voiceover (${xhr.status})`);
+      bar.firstElementChild.style.width = '100%';
+      msg.innerHTML = '<span style="color:var(--ok)">✓ Voiceover saved</span>';
       toast('Voiceover saved');
-      onChange();
-    } catch (err) {
-      state.textContent = '';
-      toast(/fetch|network/i.test(err.message) ? 'Upload failed — check the internet connection and try again.' : err.message, true);
-    }
+      setTimeout(onChange, 900);
+    };
+    xhr.onerror = () => fail('Upload failed — check the internet connection and tap Try again.');
+    xhr.send(form);
   };
 
   el.querySelector('[data-file]')?.addEventListener('change', (e) => {
     const f = e.target.files[0];
-    if (f) send(f, f.name);
+    e.target.value = ''; // so choosing the same file again still works
+    if (f) showPending(f, f.name);
   });
 
   let rec = null, timer = null;
@@ -84,7 +124,8 @@ export function renderVoiceover(el, story, locked, onChange) {
         btn.classList.remove('recording');
         const mime = rec.mimeType || 'audio/webm';
         rec = null;
-        send(new Blob(chunks, { type: mime }), `voiceover.${mime.includes('mp4') ? 'm4a' : 'webm'}`);
+        state.textContent = '';
+        showPending(new Blob(chunks, { type: mime }), `New recording.${mime.includes('mp4') ? 'm4a' : 'webm'}`, { autoStart: true });
       };
       rec.start(1000);
       const started = Date.now();

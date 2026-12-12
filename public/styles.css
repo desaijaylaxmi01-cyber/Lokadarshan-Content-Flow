@@ -201,6 +201,8 @@ dialog.wide { width: min(1000px, 96vw); }
 .stat { font-size: 22px; font-weight: 700; }
 
 /* ---------- Voiceover & video desk ---------- */
+.voice-pending { border: 1px dashed var(--info); border-radius: var(--radius); padding: 12px; display: flex; flex-direction: column; gap: 8px; background: var(--info-soft); }
+.voice-pending audio { width: 100%; }
 .voice-item { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .voice-item audio { flex: 1; min-width: 200px; height: 40px; }
 button.recording { background: var(--accent); color: var(--accent-text); border-color: var(--accent); animation: pulse 1.2s infinite; }
