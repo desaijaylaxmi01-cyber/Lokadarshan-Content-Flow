@@ -24,6 +24,8 @@ Roles: **cameraman** (upload only), **journalist**, **video_editor** (video desk
 3. Sign in with `admin@newsdesk.local` / `changeme123` and change the password.
 4. If Windows Firewall asks, click **Allow on private networks**, so phones on the office Wi-Fi can open the address shown in the black window (for example `http://192.168.1.20:3000`).
 
+**Team link (Mac):** install Cloudflare's free tunnel once with `brew install cloudflared`. From then on, `start-mac.command` also creates an `https://….trycloudflare.com` link that works from anywhere, shows it in the window, copies it, and saves it in `team-link.txt`. The link changes each time Newsdesk starts.
+
 **Mac:** double-click **`start-mac.command`** (if macOS blocks it: right-click → Open). It needs Node.js 22+ from nodejs.org. ffmpeg is installed with Homebrew if available.
 
 **To update to a newer version on a Mac:** stop Newsdesk (Control + C in its window), double-click **`update-mac.command`**, then start it again. Your `data` folder and `.env` are kept.
