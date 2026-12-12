@@ -38,7 +38,8 @@ if [ "${NEWSDESK_NO_TUNNEL:-}" != 1 ]; then
     trap 'kill "$TUNNEL_PID" 2>/dev/null' EXIT
     (
       for _ in $(seq 1 90); do
-        url="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" | grep -v '^https://api\.' | head -1)"
+        # The address is the first https:// link after "Visit it at" (its domain has changed over versions).
+        url="$(awk '/Visit it at/{f=1;next} f && match($0,/https:\/\/[A-Za-z0-9.-]+/){print substr($0,RSTART,RLENGTH); exit}' "$TUNNEL_LOG")"
         if [ -n "$url" ]; then
           printf '%s' "$url" | pbcopy 2>/dev/null
           printf '%s\n' "$url" > team-link.txt
