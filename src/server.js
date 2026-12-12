@@ -838,7 +838,14 @@ function lanAddresses() {
 
 const port = Number(process.env.PORT || 3000);
 if (process.env.NODE_ENV !== 'test') {
-  app.listen(port, () => {
+  // Express 5 calls this with an error when the port can't be used.
+  app.listen(port, (err) => {
+    if (err?.code === 'EADDRINUSE') {
+      console.error(`\nNewsdesk is already running on this computer (port ${port} is in use), probably in another Terminal window.`);
+      console.error(`Use that window, or close it and start again. To stop every copy, run:  lsof -ti tcp:${port} | xargs kill\n`);
+      process.exit(1);
+    }
+    if (err) throw err;
     console.log(`\nNewsdesk is running.\n  On this computer:   http://localhost:${port}`);
     for (const ip of lanAddresses()) console.log(`  Phones on same Wi-Fi: http://${ip}:${port}`);
     console.log('\nKeep this window open while people are using Newsdesk.\n');
